@@ -32,6 +32,7 @@ import { emitDeviceEvent } from "./socket";
 import { waRecovery } from "./waRecoveryState";
 import { captureChatMessage, recordChatReceipt } from "../chat/store";
 import { createDatabaseAuthState, closeDatabaseAuth } from "./waAuthState";
+import { getWaWebVersion } from "./waWebVersion";
 import { groupMetadataCache, getProtocolMessage, storeProtocolMessage } from "./waMessageStore";
 import { claimLiveIncoming } from "../messaging/incomingDedupe";
 import { getAutoReplyMaxAgeSeconds } from "../messaging/autoReplyAge";
@@ -105,6 +106,7 @@ const createWASocket = async (
     await waitForAuthSave(existing);
   }
 
+  const version = await getWaWebVersion();
   let _waSocket = {} as WASocket;
   const auth = await createDatabaseAuthState(phoneId,
     `${process.env.WHATSAPP_AUTH_FOLDER || "./storage/whatsapp-auth"}/${userId}-${phoneId}`,
@@ -124,11 +126,11 @@ const createWASocket = async (
   if (session.get(phoneId) && !replaceState) {
     _waSocket = session.get(phoneId)!;
   } else {
-    // const webVersion = await fetchLatestWaWebVersion({});
     const groups = groupMetadataCache(() => _waSocket);
     try { _waSocket = await _makeWASocket({
       // logger: waSocketLogOption,
       logger: pino({ level: "silent" }),
+      ...(version ? { version } : {}),
       auth: state,
       shouldSyncHistoryMessage: (m) => false,
       syncFullHistory: false,
