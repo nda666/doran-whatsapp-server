@@ -14,6 +14,7 @@ const tests = [
   'test-cd-readiness.cjs',
   'verify-registered-phones.cjs', 'verify-device-webhook.cjs',
   'verify-connection-status.cjs', 'verify-pairing-identity.cjs', 'verify-user-active.cjs',
+  'verify-qr.cjs',
   'verify-admin-user-token.cjs', 'verify-change-password.cjs',
   'verify-global-settings-password-reset.cjs', 'verify-dispatch-webhook.cjs',
   'verify-webhook-worker-retry.cjs',

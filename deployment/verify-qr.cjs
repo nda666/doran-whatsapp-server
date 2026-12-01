@@ -16,6 +16,14 @@ function socket() {
   next.ev.emit('connection.update', { qr: 'test-next-qr' });
   assert.equal((await pending).qr, 'test-next-qr');
   assert.equal(next.ev.listenerCount('connection.update'), 1);
+  const delayed = { ev: new EventEmitter() };
+  delayed.ev.on('connection.update', async update => {
+    await Promise.resolve();
+    recordQrState(delayed, update, 30_000);
+  });
+  const pendingRequests = [waitForQr(delayed, 100), waitForQr(delayed, 100)];
+  delayed.ev.emit('connection.update', { qr: 'test-delayed-qr' });
+  assert.deepEqual((await Promise.all(pendingRequests)).map(result => result.qr), ['test-delayed-qr', 'test-delayed-qr']);
   const open = socket();
   open.ev.emit('connection.update', { qr: 'test-old-qr' });
   open.ev.emit('connection.update', { connection: 'open' });
