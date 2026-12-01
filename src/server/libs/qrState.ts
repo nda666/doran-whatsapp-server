@@ -31,7 +31,7 @@ export function recordQrState(socket: WASocket, update: Partial<ConnectionState>
     delete state.qr;
     delete state.expiresAt;
   }
-  for (const notify of state.waiters) notify();
+  state.waiters.forEach(notify => notify());
 }
 
 export function waitForQr(socket: WASocket, waitMs = 20_000): Promise<{ qr?: string; connected?: boolean; pairing?: boolean; timeout: number }> {
