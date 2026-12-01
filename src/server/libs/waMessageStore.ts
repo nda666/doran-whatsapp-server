@@ -4,7 +4,11 @@ import { prisma } from "../../lib/prisma";
 import { storageHash, sealWa, openWa } from "./waStorage";
 
 const RETENTION_MS = 7 * 86400000;
-const shared = globalThis as typeof globalThis & { doranProtocolCleanupAt?: number };
+const CLEANUP_BATCH_SIZE = 500;
+const CLEANUP_BATCH_INTERVAL_MS = 10_000;
+const CLEANUP_IDLE_INTERVAL_MS = 60 * 60_000;
+const CLEANUP_ERROR_INTERVAL_MS = 60_000;
+const shared = globalThis as typeof globalThis & { doranProtocolCleanupAfter?: number };
 // A retry receipt's participant is the requesting device, not the outgoing author.
 const hashKey = (key: WAMessageKey) => storageHash(JSON.stringify([jidNormalizedUser(key.remoteJid || ""), key.id, !!key.fromMe, key.fromMe ? "" : jidNormalizedUser(key.participant || "")]));
 export async function storeProtocolMessage(phoneId: string, message: WAMessage) {
@@ -12,9 +16,19 @@ export async function storeProtocolMessage(phoneId: string, message: WAMessage) 
   const keyHash = hashKey(message.key);
   const data = { value: sealWa(JSON.stringify(message.message, BufferJSON.replacer), `${phoneId}:message:${keyHash}`), expiresAt: new Date(Date.now() + RETENTION_MS) };
   await prisma.waProtocolMessage.upsert({ where: { phoneId_keyHash: { phoneId, keyHash } }, create: { phoneId, keyHash, ...data }, update: data });
-  if (Date.now() - (shared.doranProtocolCleanupAt || 0) > 3600000) {
-    shared.doranProtocolCleanupAt = Date.now();
-    await prisma.waProtocolMessage.deleteMany({ where: { expiresAt: { lte: new Date() } } });
+  if (Date.now() < (shared.doranProtocolCleanupAfter ?? 0)) return;
+  shared.doranProtocolCleanupAfter = Infinity;
+  // Bound each transaction and give other database work time between batches.
+  try {
+    const { count } = await prisma.waProtocolMessage.deleteMany({
+      where: { expiresAt: { lte: new Date() } },
+      limit: CLEANUP_BATCH_SIZE,
+    });
+    const delay = count === CLEANUP_BATCH_SIZE ? CLEANUP_BATCH_INTERVAL_MS : CLEANUP_IDLE_INTERVAL_MS;
+    shared.doranProtocolCleanupAfter = Date.now() + delay;
+  } catch (error) {
+    shared.doranProtocolCleanupAfter = Date.now() + CLEANUP_ERROR_INTERVAL_MS;
+    console.error("WA_PROTOCOL_CLEANUP_FAILED", error instanceof Error ? error.name : "Unknown error");
   }
 }
 export async function getProtocolMessage(phoneId: string, key: WAMessageKey) {

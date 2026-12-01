@@ -41,7 +41,15 @@ function memoryDb() {
       updateMany: async ({ where, data }) => { let count = 0; for (const row of tables[name]) if (matches(row, where)) { Object.assign(row, data); count++; } return { count }; },
       update: async ({ where, data }) => { const row = await db[name].findUniqueOrThrow({ where }); Object.assign(row, data); return row; },
       upsert: async ({ where, create, update }) => { const row = await db[name].findUnique({ where }); if (row) { Object.assign(row, update); return row; } return db[name].create({ data: create }); },
-      deleteMany: async ({ where }) => { const before = tables[name].length; tables[name] = tables[name].filter(row => !matches(row, where)); return { count: before - tables[name].length }; },
+      deleteMany: async ({ where, limit = Infinity }) => {
+        let count = 0;
+        tables[name] = tables[name].filter(row => {
+          if (count >= limit || !matches(row, where)) return true;
+          count++;
+          return false;
+        });
+        return { count };
+      },
     };
   }
   return db;
@@ -109,14 +117,25 @@ function memoryDb() {
   fail = false; calls = 0; await Promise.all(Array.from({ length: 10 }, () => restrictions.refreshRestrictions('r', socket))); assert.equal(calls, 1);
   console.log('PASS active lock, unknown event, expiry, verified release, failed query, debounced checks');
 
+  const protocolCleanup = [];
+  const deleteProtocols = db.waProtocolMessage.deleteMany;
+  db.waProtocolMessage.deleteMany = async options => {
+    assert.equal(options.limit, 500);
+    protocolCleanup.push(options);
+    return deleteProtocols(options);
+  };
   const messages = load('src/server/libs/waMessageStore.ts', { '@whiskeysockets/baileys': baileys, '../../lib/prisma': { prisma: db }, './waStorage': storage });
   const key = { id: 'id', remoteJid: '6281234567890@s.whatsapp.net', fromMe: true };
+  db.tables.waProtocolMessage.push(...Array.from({ length: 501 }, () => ({ expiresAt: new Date(0) })));
   await messages.storeProtocolMessage('p', { key, message: { conversation: 'private message' } });
+  assert.equal(db.tables.waProtocolMessage.filter(row => row.expiresAt.getTime() === 0).length, 1, 'Cleanup must leave the rest of the backlog for a later batch');
   assert.equal((await messages.getProtocolMessage('p', key)).conversation, 'private message');
   assert.equal((await messages.getProtocolMessage('p', { ...key, participant: '6281234567890:7@s.whatsapp.net' })).conversation, 'private message', 'Device retry participant does not change outgoing message identity');
   assert.equal(await messages.getProtocolMessage('another', key), undefined);
-  db.tables.waProtocolMessage[0].expiresAt = new Date(0);
+  db.tables.waProtocolMessage.find(row => row.phoneId === 'p').expiresAt = new Date(0);
   assert.equal(await messages.getProtocolMessage('p', key), undefined);
+  await Promise.all(['id-2', 'id-3'].map(id => messages.storeProtocolMessage('p', { key: { ...key, id }, message: { conversation: 'fixture' } })));
+  assert.equal(protocolCleanup.length, 1, 'Concurrent writes must not schedule multiple cleanup batches');
   let fetches = 0; const cache = messages.groupMetadataCache(() => ({ groupMetadata: async id => { fetches++; return { id }; } }));
   await Promise.all([cache.get('group'), cache.get('group')]); await cache.get('group'); assert.equal(fetches, 1);
   cache.invalidate('group'); await cache.get('group'); assert.equal(fetches, 2);
