@@ -78,17 +78,24 @@ async function main() {
 
   // A manual retry must replace a closed cached socket and coalesce callers.
   let created = 0, authSaves = 0;
+  let versionLookups = 0;
+  const webVersion = [2, 3000, 1234567890];
   const handlers = new Map();
   const newSocket = () => ({ ws: { isOpen: false, isClosed: false, isClosing: false },
     authState: { creds: { me: { id: 'linked' } } },
     sendMessage() {}, end() {}, ev: { on(name, callback) { handlers.set(name, callback); } } });
   const factoryMocks = new Proxy({
     '../messaging/recipientPolicy': { ownerCanSend: async () => true },
+    './waWebVersion': { getWaWebVersion: async () => ++versionLookups === 1 ? webVersion : undefined },
     './waAuthState': { closeDatabaseAuth: async () => {}, createDatabaseAuthState: async () => ({ state: {}, saveCreds: async () => { authSaves++; }, close: async () => {}, assertOwned: async () => {} }) },
     './waMessageStore': { groupMetadataCache: () => ({ get: async () => undefined, invalidate() {} }) },
     '../chat/store': { captureChatMessage: async () => {}, recordChatReceipt: async () => {} },
     pino: { default: () => ({}) },
-    '@whiskeysockets/baileys': { default: () => { created++; return newSocket(); }, useMultiFileAuthState: async () => ({ state: {}, saveCreds: async () => { authSaves++; } }) },
+    '@whiskeysockets/baileys': { default: options => {
+      assert.equal(options.version, created === 0 ? webVersion : undefined);
+      created++;
+      return newSocket();
+    }, useMultiFileAuthState: async () => ({ state: {}, saveCreds: async () => { authSaves++; } }) },
     '../../services/phone': { getPhoneById: async () => ({ userId: 'owner', active: 1 }) },
     './phoneMaintenance': { phoneMaintenance: maintenance, retiredSockets: retired },
     './waRecoveryState': { waRecovery: state },
@@ -97,11 +104,11 @@ async function main() {
   const factory = load('src/server/libs/makeWASocket.ts', factoryMocks, { globalThis: {}, setInterval: () => ({ unref() {} }), clearInterval() {} });
   const first = await factory.default('owner', 'factory');
   assert.equal(factory.session.get('factory'), first);
-  assert.equal(await factory.default('owner', 'factory'), first); assert.equal(created, 1);
+  assert.equal(await factory.default('owner', 'factory'), first); assert.equal(created, 1); assert.equal(versionLookups, 1);
   handlers.get('creds.update')({}); await factory.waitForAuthSave(first); assert.equal(authSaves, 1);
   first.ws.isClosed = true;
   const [second, coalesced] = await Promise.all([factory.default('owner', 'factory'), factory.default('owner', 'factory')]);
-  assert.notEqual(second, first); assert.equal(second, coalesced); assert.equal(created, 2); assert.equal(retired.has(first), true);
+  assert.notEqual(second, first); assert.equal(second, coalesced); assert.equal(created, 2); assert.equal(versionLookups, 2); assert.equal(retired.has(first), true);
   console.log('WA_RECOVERY_OK: 30s watchdog, closed/stuck sockets, backoff coordination, QR/terminal/cleanup/shutdown exclusions, single sweep, DB failure, per-device isolation');
 }
 main().catch(error => { console.error(error); process.exitCode = 1; });
