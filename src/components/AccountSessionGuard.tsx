@@ -21,9 +21,16 @@ export default function AccountSessionGuard() {
   const { data: session, status, update } = useSession();
   const router = useRouter();
   const signingOut = useRef(false);
+  const sessionActions = useRef({ update, locale: router.locale });
   const dashboard = router.pathname.startsWith("/dashboard");
   const userId = session?.user?.id, token = session?.user?.token, version = session?.user?.sessionVersion;
   const valid = !!userId && session?.user?.isActive !== false;
+
+  // NextAuth can recreate update on a refresh even when the socket credentials stay the same.
+  useEffect(() => {
+    sessionActions.current = { update, locale: router.locale };
+  }, [update, router.locale]);
+
   useEffect(() => {
     if (!dashboard || status === "loading") return;
     let cancelled = false;
@@ -32,7 +39,7 @@ export default function AccountSessionGuard() {
     const logout = async () => {
       if (signingOut.current) return;
       signingOut.current = true;
-      try { await signOut({ callbackUrl: localizedPath("/signin?reason=inactive", router.locale) }); }
+      try { await signOut({ callbackUrl: localizedPath("/signin?reason=inactive", sessionActions.current.locale) }); }
       catch {
         signingOut.current = false;
         if (!cancelled) retry = setTimeout(() => void confirmSession(), 5000);
@@ -46,7 +53,7 @@ export default function AccountSessionGuard() {
       if (cancelled) return;
       if (result === "inactive") { await logout(); return; }
       if (result === "active") {
-        try { await update(); } catch { /* Retry without clearing the login cookie. */ }
+        try { await sessionActions.current.update(); } catch { /* Retry without clearing the login cookie. */ }
       }
       if (!cancelled) retry = setTimeout(() => void confirmSession(), 5000);
     };
@@ -55,6 +62,6 @@ export default function AccountSessionGuard() {
     const socket = io({ path: "/socket.io", auth: { token, sessionVersion: version ?? 0 } });
     socket.on("account:disabled", () => { void logout(); });
     return () => { cleanup(); socket.disconnect(); };
-  }, [dashboard, status, valid, userId, token, version, update]);
+  }, [dashboard, status, valid, userId, token, version]);
   return null;
 }
