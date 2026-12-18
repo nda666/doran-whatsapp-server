@@ -51,12 +51,12 @@ const response = () => ({ code: 200, setHeader() {}, status(n) { this.code=n;ret
   user.isActive=false;assert.equal((await config.callbacks.session({session:{user:{}},token:{id:user.id,sessionVersion:1}})).user,undefined);
   const effects=[], listeners={};let logouts=0;
   const Guard=load('src/components/AccountSessionGuard.tsx', {
-    react:{useEffect:fn=>effects.push(fn),useRef:()=>({current:false})},
+    react:{useEffect:fn=>effects.push(fn),useRef:initial=>({current:initial})},
     'next/router':{useRouter:()=>({pathname:'/dashboard'})},
     'next-auth/react':{useSession:()=>({data:{user:{id:'user',token:'test',isActive:true,sessionVersion:1}},status:'authenticated'}),signOut:async options=>{assert.equal(options.callbackUrl,'/signin?reason=inactive');logouts++;}},
     'socket.io-client':{io:()=>({on:(event,fn)=>{listeners[event]=fn;},disconnect:()=>{}})},
   }).default;
-  Guard();const cleanup=effects[0]();listeners['account:disabled']();listeners['account:disabled']();assert.equal(logouts,1);cleanup();
+  Guard();const cleanups=effects.map(effect=>effect());listeners['account:disabled']();listeners['account:disabled']();assert.equal(logouts,1);for(const cleanup of cleanups)cleanup?.();
   const approval=load('src/pages/api/admin/users/[id]/approval.ts', {
     '@/lib/prisma': { prisma: db }, '@/lib/access': access, '@/middleware/apiSuperAdminMiddleware': defaults(fn=>fn), '@/server/libs/socket': { getSocketIO: socket },
     '@/server/libs/makeWASocket': { suspendOwnedWaSessions: async id => { assert.equal(id, 'user'); assert.equal(user.approvalStatus, 'REJECTED'); suspensions++; } },
