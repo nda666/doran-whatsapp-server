@@ -3,6 +3,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 const ts = require('typescript');
+const { Prisma } = require('@prisma/client');
 function load(name, mocks) {
   const code = ts.transpileModule(fs.readFileSync(path.join(__dirname, '..', name), 'utf8'), {
     compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020, esModuleInterop: true, jsx: ts.JsxEmit.ReactJSX },
@@ -18,9 +19,10 @@ assert.equal(phoneCleanupSchema.safeParse({ ...empty, clearAuth: true }).success
 assert.equal(phoneCleanupSchema.safeParse({ ...empty, deleteRecord: true }).success, false);
 assert.equal(phoneCleanupSchema.safeParse(defaultCleanupOptions).success, true);
 
-async function scenario(options, { missing = false, busy = false, logoutFail = false, authSaveFail = false, scopeOwner = 'owner', unsafeAuth = false, bigContacts = 3, failContactBatch = 0 } = {}) {
+async function scenario(options, { missing = false, busy = false, logoutFail = false, authSaveFail = false, scopeOwner = 'owner', unsafeAuth = false, bigContacts = 3, failContactBatch = 0, protocolRows = 0, protocolLocks = [] } = {}) {
   let phone = missing ? null : { id: 'phone', userId: 'owner', name: 'Kasir', active: 1, token: 'old-token', number: '628123', account_name: 'Old', webhookUrl: 'https://example.com' };
   let contacts = bigContacts, replies = 2, history = 4, ended = false, loggedOut = false, removed = false, contactBatches = 0;
+  let protocolAttempts = 0;
   let leaseToken = null;
   const events = [];
   const socket = { user: { id: '628123' }, ws: { isOpen: true }, ev: { removeAllListeners() {} },
@@ -36,11 +38,21 @@ async function scenario(options, { missing = false, busy = false, logoutFail = f
     }, deleteMany: async () => { leaseToken = null; } },
     chatMessage: { count: async () => 0, findMany: async () => [] },
     chatConversation: { findMany: async () => [], deleteMany: async () => {} },
-    waProtocolMessage: { findMany: async () => [], deleteMany: async () => {} },
     waDispatch: { count: async () => 0, findMany: async () => history ? [{id:'job'}] : [], deleteMany: async () => { history = 0; } },
     dispatchWebhookEvent: { deleteMany: async () => {} },
     deviceContact: { findMany: async ({where,take}) => { assert.equal(where.phoneId,'phone');assert.equal(where.userId,'owner');assert.ok(take<=200);return Array.from({length:Math.min(contacts,take)},(_,i)=>({id:'contact'+i})); }, deleteMany: async ({where}) => { assert.ok(where.id.in.length<=200);if(++contactBatches===failContactBatch)throw Error('BATCH_FAILED');contacts-=where.id.in.length; } }, autoReply: { findMany: async () => replies ? [{id:'reply'}] : [], deleteMany: async () => { replies = 0; } },
-    $queryRaw: async query => {assert.ok(!String(query).includes('dispatch_webhook_settings'),'device cleanup must not take the global dispatch-webhook mutex');return [];}, $executeRaw: async () => 0, $transaction: async callback => callback(p),
+    $queryRaw: async query => {assert.ok(!String(query).includes('dispatch_webhook_settings'),'device cleanup must not take the global dispatch-webhook mutex');return [];},
+    $executeRaw: async (query, id) => {
+      assert.match(query.join('?'), /DELETE FROM wa_protocol_messages WHERE phoneId = \? ORDER BY keyHash LIMIT 50/);
+      assert.equal(id, 'phone');
+      protocolAttempts++;
+      const lock = protocolLocks.shift();
+      if (lock) throw new Prisma.PrismaClientKnownRequestError('Simulated database conflict', { clientVersion: 'test', ...lock });
+      const count = Math.min(protocolRows, 50);
+      protocolRows -= count;
+      return count;
+    },
+    $transaction: async callback => callback(p),
   };
   const service = load('src/server/cleanupPhone.ts', {
     '../lib/prisma': { prisma: p }, './libs/makeWASocket': { session: sessions, waitForAuthSave: async () => { if(authSaveFail)throw Error('WA_AUTH_LEASE_LOST'); }, waitForPendingSocket: async () => {} },
@@ -57,7 +69,7 @@ async function scenario(options, { missing = false, busy = false, logoutFail = f
   try { await service.cleanupPhone('phone', { userId: scopeOwner }, options); } catch (e) { error = e; }
   assert.equal(maintenance.size, 0, 'maintenance lock released even on failure');
   assert.equal(leaseToken, null, 'cleanup sender lease released');
-  return { phone, contacts, replies, history, ended, loggedOut, removed, events, error, contactBatches };
+  return { phone, contacts, replies, history, ended, loggedOut, removed, events, error, contactBatches, protocolRows, protocolAttempts };
 }
 (async () => {
   const calls = [];
@@ -139,5 +151,23 @@ async function scenario(options, { missing = false, busy = false, logoutFail = f
   const keepFailedAuth = await scenario({...empty,disconnect:true}, {authSaveFail:true});assert.equal(keepFailedAuth.error.message,'WA_AUTH_LEASE_LOST');assert.equal(keepFailedAuth.removed,false);
   const large = await scenario(defaultCleanupOptions, {bigContacts:8286});assert.equal(large.error,undefined);assert.equal(large.contacts,0);assert.equal(large.contactBatches,42);
   const interrupted = await scenario(defaultCleanupOptions, {bigContacts:8286,failContactBatch:2});assert.equal(interrupted.error.message,'BATCH_FAILED');assert.equal(interrupted.contacts,8086);assert.equal(interrupted.phone.active,0);assert.equal(interrupted.phone.token,'old-token');assert.deepEqual(interrupted.events,[]);
-  console.log('PHONE_CLEANUP_OK: modal choices, second confirmation, full reset, delete, selective cleanup, access denial, safe paths, busy sender, logout failure, lock release');
+  const retried = await scenario({ ...defaultCleanupOptions, deleteRecord: true }, {
+    protocolRows: 125, protocolLocks: [{ code: 'P2034' }, { code: 'P2010', meta: { code: '1213' } }],
+  });
+  assert.equal(retried.error, undefined);
+  assert.equal(retried.protocolRows, 0);
+  assert.equal(retried.phone, null);
+  assert.deepEqual(retried.events, ['device.deleted']);
+  const exhausted = await scenario({ ...defaultCleanupOptions, deleteRecord: true }, {
+    protocolRows: 125, protocolLocks: Array.from({ length: 4 }, () => ({ code: 'P2010', meta: { code: '1205' } })),
+  });
+  assert.equal(exhausted.protocolAttempts, 4, 'one attempt plus three retries');
+  assert.equal(exhausted.error?.code, 'P2010');
+  assert.equal(exhausted.error?.meta.code, '1205');
+  assert.equal(exhausted.protocolRows, 125);
+  assert.equal(exhausted.phone?.id, 'phone');
+  assert.equal(exhausted.phone?.active, 0);
+  assert.equal(exhausted.phone?.token, 'old-token');
+  assert.deepEqual(exhausted.events, []);
+  console.log('PHONE_CLEANUP_OK: reset/delete, access, bounded batches, lock retries and exhaustion, failure state, lock release');
 })().catch(error => { console.error(error); process.exitCode = 1; });

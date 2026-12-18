@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 import { prisma } from "../lib/prisma";
 import type { PhoneCleanupOptions } from "../lib/phoneCleanup";
 import { Prisma } from "@prisma/client";
@@ -44,12 +45,22 @@ export async function cleanupPhone(id: string, scope: Prisma.PhoneWhereInput, op
     if (renewed.count !== 1) throw new PhoneCleanupError("Kunci pembersihan berakhir. Ulangi pembersihan perangkat.");
   };
   const batch = async <T,>(work: (tx: Prisma.TransactionClient) => Promise<T>) => {
-    await renewLease();
-    return prisma.$transaction(async tx => {
-      await tx.$queryRaw`SELECT id FROM phones WHERE id = ${id} FOR UPDATE`;
-      if (!await tx.phone.findFirst({ where: { id, ...scope } })) throw new PhoneCleanupError("Data tidak ditemukan.", 404);
-      return work(tx);
-    }, { maxWait: 10_000, timeout: 120_000 });
+    for (let attempt = 0; ; attempt++) {
+      await renewLease();
+      try {
+        return await prisma.$transaction(async tx => {
+          await tx.$queryRaw`SELECT id FROM phones WHERE id = ${id} FOR UPDATE`;
+          if (!await tx.phone.findFirst({ where: { id, ...scope } })) throw new PhoneCleanupError("Data tidak ditemukan.", 404);
+          return work(tx);
+        }, { maxWait: 10_000, timeout: 120_000 });
+      } catch (error) {
+        const retryable = error instanceof Prisma.PrismaClientKnownRequestError &&
+          (error.code === "P2034" ||
+            (error.code === "P2010" && ["1205", "1213"].includes(String(error.meta?.code))));
+        if (!retryable || attempt >= 3) throw error;
+        await delay(100 * (attempt + 1) + Math.random() * 100);
+      }
+    }
   };
   try {
     const authTarget = options.clearAuth ? await authFolderTarget(phone.userId, id) : undefined;
@@ -121,11 +132,10 @@ export async function cleanupPhone(id: string, scope: Prisma.PhoneWhereInput, op
       return rows.length;
     })) {}
     if (options.clearHistory || options.deleteRecord) {
-      while (await batch(async tx => {
-        const rows = await tx.waProtocolMessage.findMany({ where: { phoneId: id }, select: { keyHash: true }, take: 200 });
-        if (rows.length) await tx.waProtocolMessage.deleteMany({ where: { phoneId: id, keyHash: { in: rows.map(row => row.keyHash) } } });
-        return rows.length;
-      })) {}
+      // Delete in primary-key order with one bounded statement per transaction.
+      while (await batch(tx => tx.$executeRaw`
+        DELETE FROM wa_protocol_messages WHERE phoneId = ${id} ORDER BY keyHash LIMIT 50
+      `)) {}
       while (true) {
         const rows = await batch(async tx => {
           const messages = await tx.chatMessage.findMany({ where: { conversation: { phoneId: id, userId: phone.userId } }, select: { id: true, mediaPath: true }, take: 200 });
