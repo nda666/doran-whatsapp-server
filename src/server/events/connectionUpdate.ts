@@ -24,7 +24,7 @@ const reconnectTimers = waRecovery.timers;
 
 function describeSessionError(error: NonNullable<ConnectionState["lastDisconnect"]>["error"]) {
   const detail = error as (Error & {
-    data?: { tag?: unknown; attrs?: { code?: unknown; reason?: unknown }; code?: unknown; reason?: unknown };
+    data?: { tag?: unknown; attrs?: { code?: unknown; reason?: unknown; class?: unknown }; code?: unknown; reason?: unknown };
   }) | undefined;
   const message = detail?.message;
   const source = message?.startsWith("Stream Errored (") ? "stream_error"
@@ -33,11 +33,14 @@ function describeSessionError(error: NonNullable<ConnectionState["lastDisconnect
   const tag = source === "stream_error" ? detail?.data?.tag : undefined;
   const attrs = source === "stream_error" ? detail?.data?.attrs
     : source === "connection_failure" ? detail?.data : undefined;
+  const stanzaClass = source === "stream_error" ? detail?.data?.attrs?.class : undefined;
   const numericCode = (value: unknown) =>
     (typeof value === "string" || typeof value === "number") && /^\d{1,4}$/.test(String(value))
       ? Number(value) : undefined;
   // Baileys error messages, stacks and raw nodes can contain identifiers or auth data.
   return { source, tag: typeof tag === "string" && /^[a-z][a-z:-]{0,39}$/.test(tag) ? tag : undefined,
+    protocolClass: typeof stanzaClass === "string" && ["status", "message", "receipt", "notification", "call"].includes(stanzaClass)
+      ? stanzaClass : undefined,
     protocolCode: numericCode(attrs?.code), protocolReason: numericCode(attrs?.reason) };
 }
 

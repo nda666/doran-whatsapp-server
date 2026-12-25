@@ -82,15 +82,16 @@ async function main() {
   const failure = socket('store', { connected: true });
   Object.assign(state.sockets.get(failure), { connectedAt: Date.now() - 3_000_000, webVersion: '2.3000.12345' });
   await connection.default(failure, 'owner', 'store', close(500, {
-    message: 'Stream Errored (internal-server-error)', stack: 'fixture-secret',
-    data: { tag: 'internal-server-error', attrs: { code: '500', jid: 'fixture-secret' }, content: 'fixture-secret' },
+    message: 'Stream Errored (ack)', stack: 'fixture-secret',
+    data: { tag: 'ack', attrs: { class: 'status', code: '500', jid: 'fixture-secret' }, content: 'fixture-secret' },
   }));
   assert.equal(state.blocked.has('store'), false);
   assert(timers[1].delay >= 15000 && timers[1].delay <= 21000);
   const log = logs.find(([event]) => event === 'WA_SESSION_500')[1];
   assert(!log.includes('fixture-secret'));
   const detail = JSON.parse(log);
-  assert.equal(detail.tag, 'internal-server-error');
+  assert.equal(detail.tag, 'ack');
+  assert.equal(detail.protocolClass, 'status');
   assert.equal(detail.protocolCode, 500);
   assert.equal(detail.webVersion, '2.3000.12345');
   assert(detail.onlineMs >= 3_000_000);

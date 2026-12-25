@@ -1,7 +1,10 @@
 const assert = require('node:assert/strict');
+const { EventEmitter } = require('node:events');
 const fs = require('node:fs');
+const https = require('node:https');
 const os = require('node:os');
 const path = require('node:path');
+const { Readable } = require('node:stream');
 
 async function main() {
   process.env.WHATSAPP_ENABLED = 'false';
@@ -83,17 +86,21 @@ async function main() {
     process.env.WHATSAPP_ENABLED = 'false';
     await prisma.$disconnect();
   }
-  const originalFetch = global.fetch;
-  global.fetch = async () => {
-    const response = new Response('<html><head><title>Offline preview fixture</title></head><body>Fixture</body></html>', { headers: { 'content-type': 'text/html' } });
-    Object.defineProperty(response, 'url', { value: 'https://example.com' });
-    return response;
+  const originalRequest = https.request;
+  const previewUrl = 'https://93.184.216.34/';
+  https.request = (url, _options, respond) => {
+    assert.equal(url.href, previewUrl);
+    const request = new EventEmitter();
+    const response = Readable.from([Buffer.from('<html><head><title>Offline preview fixture</title></head><body>Fixture</body></html>')]);
+    response.headers = { 'content-type': 'text/html' };
+    response.statusCode = 200;
+    request.end = () => queueMicrotask(() => respond(response));
+    return request;
   };
   try {
-    const previewOptions = { thumbnailWidth: 192, fetchOpts: { timeout: 1000, resolveDNSHost: async () => '93.184.216.34' } };
-    const preview = await baileys.getUrlInfo('https://example.com', previewOptions);
+    const preview = await baileys.getUrlInfo(previewUrl, { thumbnailWidth: 192, fetchOpts: { timeout: 1000 } });
     assert.equal(preview?.title, 'Offline preview fixture');
-  } finally { global.fetch = originalFetch; }
+  } finally { https.request = originalRequest; }
   console.log('BAILEYS_LINK_PREVIEW_COMPATIBILITY_OK');
 }
 
