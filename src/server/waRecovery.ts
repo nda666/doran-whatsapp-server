@@ -1,7 +1,7 @@
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { prisma } from "../lib/prisma";
-import makeWASocket, { session, waitForAuthSave, waitForPendingSocket, suspendWaPhone, reconcileWaOffline } from "./libs/makeWASocket";
+import { reconnectLinkedWASocket, session, waitForAuthSave, waitForPendingSocket, suspendWaPhone, reconcileWaOffline } from "./libs/makeWASocket";
 import { ownerCanSend } from "./messaging/recipientPolicy";
 import { phoneMaintenance, retiredSockets } from "./libs/phoneMaintenance";
 import { waRecovery } from "./libs/waRecoveryState";
@@ -53,7 +53,7 @@ export async function recoverWaConnections() {
         if (phoneMaintenance.has(phone.id) || waRecovery.blocked.has(phone.id) || waRecovery.timers.has(phone.id)) continue;
         if (!(await hasLinkedAuth(phone.userId, phone.id))) continue;
         console.info("WA_AUTO_RECOVERY", JSON.stringify({ phoneId: phone.id }));
-        await makeWASocket(phone.userId, phone.id);
+        await reconnectLinkedWASocket(phone.userId, phone.id);
       } catch (error) {
         console.error("WA_AUTO_RECOVERY_FAILED", phone.id, error instanceof Error ? error.message : "Unknown error");
       }

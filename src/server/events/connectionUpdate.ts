@@ -9,7 +9,7 @@ import {
 
 import { prisma } from "../../lib/prisma";
 import { WaSockQrTimeout } from "../constant";
-import makeWASocket, { deleteSession, getAllSession, waitForAuthSave } from "../libs/makeWASocket";
+import makeWASocket, { deleteSession, getAllSession, reconnectLinkedWASocket, waitForAuthSave } from "../libs/makeWASocket";
 import { emitDeviceEvent } from "../libs/socket";
 import { recordPairingProgress } from "../libs/pairingState";
 import { updateDevice } from "../deviceWebhook/events";
@@ -21,6 +21,25 @@ import { recordTrafficReconnect } from "../messaging/trafficGuard";
 
 const reconnectAttempts = waRecovery.attempts;
 const reconnectTimers = waRecovery.timers;
+
+function describeSessionError(error: NonNullable<ConnectionState["lastDisconnect"]>["error"]) {
+  const detail = error as (Error & {
+    data?: { tag?: unknown; attrs?: { code?: unknown; reason?: unknown }; code?: unknown; reason?: unknown };
+  }) | undefined;
+  const message = detail?.message;
+  const source = message?.startsWith("Stream Errored (") ? "stream_error"
+    : message === "Connection Failure" ? "connection_failure"
+    : message?.startsWith("WebSocket Error (") ? "websocket_error" : "other";
+  const tag = source === "stream_error" ? detail?.data?.tag : undefined;
+  const attrs = source === "stream_error" ? detail?.data?.attrs
+    : source === "connection_failure" ? detail?.data : undefined;
+  const numericCode = (value: unknown) =>
+    (typeof value === "string" || typeof value === "number") && /^\d{1,4}$/.test(String(value))
+      ? Number(value) : undefined;
+  // Baileys error messages, stacks and raw nodes can contain identifiers or auth data.
+  return { source, tag: typeof tag === "string" && /^[a-z][a-z:-]{0,39}$/.test(tag) ? tag : undefined,
+    protocolCode: numericCode(attrs?.code), protocolReason: numericCode(attrs?.reason) };
+}
 
 export function stopReconnectTimers() {
   for (const timer of Array.from(reconnectTimers.values())) clearTimeout(timer);
@@ -53,11 +72,13 @@ export default async function connectionUpdate(
       console.error("WA_QR_SCAN_PERSIST_FAILED", phoneId, error instanceof Error ? error.message : "Unknown error");
     }
   }
+  const { connection, lastDisconnect } = update;
+  const reportedStatus = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode;
   const phase = recordPairingProgress(phoneId, update);
   if (phase && phase !== "qr") await emitDeviceEvent(phoneId, "connectionState", {
     phoneId,
     connection: phase === "connected" ? "open" : phase === "error" ? "close" : "pairing",
-    status: (update.lastDisconnect?.error as any)?.output?.statusCode,
+    status: reportedStatus,
   });
   if (waSock.user) {
     await emitDeviceEvent(phoneId, "waUser", { phoneId, waUser: waSock.user });
@@ -79,9 +100,8 @@ export default async function connectionUpdate(
     // });
   }
 
-  const { connection, lastDisconnect } = update;
   if (connection === "open" || connection === "close") {
-    console.info("WA_CONNECTION_STATE", JSON.stringify({ phoneId, connection, status: (lastDisconnect?.error as any)?.output?.statusCode }));
+    console.info("WA_CONNECTION_STATE", JSON.stringify({ phoneId, connection, status: reportedStatus }));
     // Device connectivity is independent of WhatsApp presence/showOnline.
     // Persist before notifying clients so their refetch sees the new state.
     const isOnline = connection === "open";
@@ -110,23 +130,45 @@ export default async function connectionUpdate(
     if (persisted) await emitDeviceEvent(phoneId, "isOnline", { phoneId, isOnline });
   }
   if (connection === "open") {
-    await recordTrafficReconnect(phoneId).catch(error => console.error("WA_TRAFFIC_RECONNECT_FAILED", phoneId, error instanceof Error ? error.message : "Unknown error"));
+    const previous = waRecovery.disconnects?.get(phoneId);
+    if (previous && previous.code === DisconnectReason.badSession) {
+      console.info("WA_SESSION_500_RECOVERED", JSON.stringify({ phoneId, offlineMs: Date.now() - previous.at }));
+    }
     waRecovery.disconnects?.delete(phoneId);
     waRecovery.blocked.delete(phoneId);
     const health = waRecovery.sockets.get(waSock);
-    if (health) health.connected = true;
+    if (health) {
+      health.connected = true;
+      health.connectedAt = Date.now();
+    }
     reconnectAttempts.delete(phoneId);
     const pending = reconnectTimers.get(phoneId);
     if (pending) clearTimeout(pending);
     reconnectTimers.delete(phoneId);
+    await recordTrafficReconnect(phoneId).catch(error => console.error("WA_TRAFFIC_RECONNECT_FAILED", phoneId, error instanceof Error ? error.message : "Unknown error"));
     const waUser = waSock.user;
     if (waUser) await prisma.$transaction(tx => updateDevice(tx, { id: phoneId, userId }, {
       number: waUser.id.split(":")[0].split("@")[0], account_name: waUser.name,
     }));
   }
   if (connection === "close") {
-    const status = (lastDisconnect?.error as any)?.output?.statusCode;
-    waRecovery.disconnects?.set(phoneId, { code: status, at: Date.now() });
+    const now = Date.now();
+    const linked = !!waSock.authState?.creds.me?.id;
+    const fault = reportedStatus === DisconnectReason.badSession ? describeSessionError(lastDisconnect?.error) : undefined;
+    // An explicit conflict can arrive wrapped in a generic 500.
+    const status = fault?.tag === "conflict" ? DisconnectReason.connectionReplaced : reportedStatus;
+    const health = waRecovery.sockets.get(waSock);
+    const closedAt = lastDisconnect?.date?.getTime() ?? now;
+    const disabled = process.env.WHATSAPP_ENABLED === "false";
+    const terminal = status === DisconnectReason.connectionReplaced ||
+      status === DisconnectReason.forbidden || status === DisconnectReason.multideviceMismatch;
+    waRecovery.disconnects?.set(phoneId, { code: status, at: now });
+    if (fault) console.info("WA_SESSION_500", JSON.stringify({
+      phoneId, status: reportedStatus, ...fault, linked, webVersion: health?.webVersion,
+      socketAgeMs: health ? Math.max(0, closedAt - health.createdAt) : undefined,
+      onlineMs: health?.connectedAt !== undefined ? Math.max(0, closedAt - health.connectedAt) : undefined,
+      decision: disabled ? "disabled" : terminal ? "blocked" : linked ? "retry" : "unlinked",
+    }));
     retiredSockets.add(waSock);
     deleteSession(phoneId);
     const pending = reconnectTimers.get(phoneId);
@@ -134,10 +176,7 @@ export default async function connectionUpdate(
     reconnectTimers.delete(phoneId);
 
     // reconnect if not logged out
-    if (
-      (lastDisconnect?.error as any)?.output?.statusCode ==
-      DisconnectReason.loggedOut
-    ) {
+    if (status === DisconnectReason.loggedOut) {
       waRecovery.blocked.add(phoneId);
       await waitForAuthSave(waSock).catch(() => {});
       await clearDatabaseAuth(phoneId);
@@ -148,28 +187,32 @@ export default async function connectionUpdate(
       reconnectAttempts.delete(phoneId);
       return;
     }
-    if (process.env.WHATSAPP_ENABLED === "false" ||
-        status === DisconnectReason.connectionReplaced ||
-        status === DisconnectReason.badSession ||
-        status === DisconnectReason.forbidden ||
-        status === DisconnectReason.multideviceMismatch) {
+    if (disabled || terminal) {
       waRecovery.blocked.add(phoneId);
       return;
     }
     // Expired QR sessions need a user scan, not an endless background QR loop.
-    if (!waSock.authState?.creds.me?.id && status !== DisconnectReason.restartRequired) return;
+    if (!linked && status !== DisconnectReason.restartRequired) return;
     const attempts = (reconnectAttempts.get(phoneId) || 0) + 1;
     reconnectAttempts.set(phoneId, attempts);
     // Jitter keeps many numbers from reconnecting in lockstep after a shared outage.
-    const delay = status === DisconnectReason.restartRequired ? 500 : Math.round(Math.min(60_000, 2_000 * 2 ** Math.min(attempts - 1, 5)) * (1 + Math.random() * 0.4));
+    const delay = status === DisconnectReason.restartRequired ? 500
+      : status === DisconnectReason.badSession
+        ? Math.min(300_000, Math.round(15_000 * 2 ** Math.min(attempts - 1, 5) * (1 + Math.random() * 0.4)))
+        : Math.round(Math.min(60_000, 2_000 * 2 ** Math.min(attempts - 1, 5)) * (1 + Math.random() * 0.4));
+    if (fault) console.info("WA_SESSION_500_RETRY", JSON.stringify({ phoneId, attempts, delayMs: delay }));
     const timer = setTimeout(() => {
-      reconnectTimers.delete(phoneId);
-      if (process.env.WHATSAPP_ENABLED === "false" || process.env.DORAN_SHUTTING_DOWN === "true") return;
       waitForAuthSave(waSock).then(() => {
+        if (reconnectTimers.get(phoneId) !== timer) return;
+        reconnectTimers.delete(phoneId);
+        if (process.env.WHATSAPP_ENABLED === "false") return;
         if (phoneMaintenance.has(phoneId) || waRecovery.blocked.has(phoneId) || process.env.DORAN_SHUTTING_DOWN === "true") return;
-        return makeWASocket(userId, phoneId);
+        return status === DisconnectReason.restartRequired
+          ? makeWASocket(userId, phoneId)
+          : reconnectLinkedWASocket(userId, phoneId);
       }).catch(error => {
-        console.error("WhatsApp reconnect failed:", error.message);
+        if (reconnectTimers.get(phoneId) === timer) reconnectTimers.delete(phoneId);
+        console.error("WhatsApp reconnect failed:", phoneId, error.message);
       });
     }, delay);
     timer.unref();

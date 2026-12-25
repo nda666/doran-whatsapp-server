@@ -8,6 +8,7 @@ import { getTrafficPolicy } from "../dispatch/settings";
 import pino from "pino";
 
 import _makeWASocket, {
+  DEFAULT_CONNECTION_CONFIG,
   generateMessageIDV2,
   WASocket,
 } from "@whiskeysockets/baileys";
@@ -79,7 +80,8 @@ const waSocketLogOption = pino({
 const createWASocket = async (
   userId: string,
   phoneId: string,
-  replaceState = false
+  replaceState: boolean,
+  linkedOnly: boolean
 ): Promise<WASocket> => {
   if (process.env.WHATSAPP_ENABLED === "false") {
     throw new Error("Koneksi WhatsApp dinonaktifkan sementara.");
@@ -119,6 +121,10 @@ const createWASocket = async (
       }
     });
   const { state, saveCreds } = auth;
+  if (linkedOnly && !state.creds.me?.id) {
+    await auth.close();
+    throw new Error("WA_RECONNECT_AUTH_NOT_LINKED");
+  }
   // An admin may disable the owner while auth migration/lease acquisition is awaiting I/O.
   try { if (!await ownerCanSend(userId)) throw new SendGuardError("ACCOUNT_INACTIVE"); }
   catch (error) { await auth.close(); throw error; }
@@ -149,7 +155,10 @@ const createWASocket = async (
     bindPairingIdentity(_waSocket, phone.number);
     rejectedPairings.delete(phoneId);
     waRecovery.blocked.delete(phoneId);
-    waRecovery.sockets.set(_waSocket, { createdAt: Date.now(), connected: false });
+    waRecovery.sockets.set(_waSocket, {
+      createdAt: Date.now(), connected: false,
+      webVersion: (version ?? DEFAULT_CONNECTION_CONFIG?.version)?.join("."),
+    });
     session.set(phoneId, _waSocket);
     const activeOwner = async () => {
       if (retiredSockets.has(_waSocket) || session.get(phoneId) !== _waSocket) return false;
@@ -362,16 +371,22 @@ const createWASocket = async (
   return _waSocket;
 };
 
-const makeWASocket = (userId: string, phoneId: string, replaceState = false): Promise<WASocket> => {
+function openWASocket(userId: string, phoneId: string, replaceState: boolean, linkedOnly: boolean): Promise<WASocket> {
   if (phoneMaintenance.has(phoneId)) return Promise.reject(new Error("Perangkat sedang dibersihkan."));
   if (process.env.DORAN_SHUTTING_DOWN === "true") return Promise.reject(new Error("Server sedang berhenti."));
   const key = `${userId}:${phoneId}`;
   const pending = pendingSockets.get(key);
   if (pending) return pending;
-  const creating = createWASocket(userId, phoneId, replaceState).finally(() => pendingSockets.delete(key));
+  const creating = createWASocket(userId, phoneId, replaceState, linkedOnly).finally(() => pendingSockets.delete(key));
   pendingSockets.set(key, creating);
   return creating;
-};
+}
+
+const makeWASocket = (userId: string, phoneId: string, replaceState = false) =>
+  openWASocket(userId, phoneId, replaceState, false);
+
+export const reconnectLinkedWASocket = (userId: string, phoneId: string) =>
+  openWASocket(userId, phoneId, false, true);
 
 export const deleteSession = (phoneId: string) => {
   session.delete(phoneId);
