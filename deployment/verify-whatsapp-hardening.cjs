@@ -105,16 +105,28 @@ function memoryDb() {
   console.log('PASS encryption, identity-preserving import, token roundtrip/deletion, restart, lease competition/fencing, logout tombstone, corrupt import');
 
   class SendGuardError extends Error { constructor(code) { super(code); this.code = code; } }
-  const restrictions = load('src/server/messaging/restrictions.ts', { '../../lib/prisma': { prisma: db }, './safety': { SendGuardError } });
+  const restrictions = load('src/server/messaging/restrictions.ts', {
+    '@whiskeysockets/baileys': require('@whiskeysockets/baileys'),
+    '@whiskeysockets/baileys/lib/Socket/mex.js': require('@whiskeysockets/baileys/lib/Socket/mex.js'),
+    '../../lib/prisma': { prisma: db }, './safety': { SendGuardError },
+    '../../lib/waRestrictionStatus': load('src/lib/waRestrictionStatus.ts', {}),
+    '../libs/phoneMaintenance': { retiredSockets: new WeakSet() },
+  });
   let calls = 0, locked = true, fail = false;
-  const socket = { fetchAccountReachoutTimelock: async () => { calls++; if (fail) throw Error('Offline'); return { isActive: locked, enforcementType: 'WEB_COMPANION_ONLY', timeEnforcementEnds: new Date(0) }; }, fetchNewChatMessageCap: async () => ({ total_quota: 10, used_quota: 9 }) };
+  const socket = { ws: { isOpen: true }, generateMessageTag: () => 'restriction-test', query: async () => {
+    calls++;
+    if (fail) throw Error('Offline');
+    return { tag: 'iq', attrs: {}, content: [{ tag: 'result', attrs: {}, content: Buffer.from(JSON.stringify({
+      data: { xwa2_fetch_account_reachout_timelock: { is_active: locked, enforcement_type: 'WEB_COMPANION_ONLY', time_enforcement_ends: '0' } },
+    })) }] };
+  }, fetchNewChatMessageCap: async () => ({ total_quota: 10, used_quota: 9 }) };
   await assert.rejects(restrictions.requireUnrestricted('r', socket), e => e.code === 'WA_ACCOUNT_RESTRICTED');
   await restrictions.recordRestriction('r', {});
   await assert.rejects(restrictions.requireUnrestricted('r', socket), e => e.code === 'WA_ACCOUNT_RESTRICTED');
   assert(db.tables.waRestriction.find(row => row.phoneId === 'r').active, 'Expiry/unknown event cannot clear active lock');
   locked = false; await restrictions.refreshRestrictions('r', socket); await restrictions.requireUnrestricted('r', socket);
   fail = true; await assert.rejects(restrictions.requireUnrestricted('r', { ...socket }), e => e.code === 'WA_RESTRICTION_UNKNOWN');
-  fail = false; calls = 0; await Promise.all(Array.from({ length: 10 }, () => restrictions.refreshRestrictions('r', socket))); assert.equal(calls, 1);
+  fail = false; calls = 0; await Promise.all(Array.from({ length: 10 }, () => restrictions.refreshReachoutRestriction('r', socket))); assert.equal(calls, 1);
   console.log('PASS active lock, unknown event, expiry, verified release, failed query, debounced checks');
 
   const protocolCleanup = [];

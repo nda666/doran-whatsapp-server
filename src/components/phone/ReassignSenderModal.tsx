@@ -35,8 +35,13 @@ export default function ReassignSenderModal({ phone, token, onClose, onSaved }: 
     try {
       const response = await axios.post<{ count: number }>(endpoint, { targetPhoneId: target, scope }, { headers: { Authorization: `Bearer ${token}` } });
       onSaved(response.data.count);
-    } catch (e: any) {
-      setError(e.response?.data?.message || "Hasil pengalihan belum dapat dipastikan. Tutup dan muat ulang sebelum mencoba kembali.");
+    } catch (error) {
+      const response = axios.isAxiosError<{ message?: string }>(error) ? error.response : undefined;
+      if (response?.status === 409) {
+        setTarget(undefined);
+        setPreview(current => current && { ...current, options: current.options.filter(option => option.id !== target) });
+      }
+      setError(response?.data?.message || "Hasil pengalihan belum dapat dipastikan. Tutup dan muat ulang sebelum mencoba kembali.");
     } finally { busy.current = false; setSaving(false); }
   };
   return <Modal open title={uiText("Ubah nomor pengiriman")} onCancel={onClose} onOk={save}
@@ -66,7 +71,7 @@ export default function ReassignSenderModal({ phone, token, onClose, onSaved }: 
       </>}
       <Select style={{ width: "100%" }} showSearch optionFilterProp="label" loading={loading} disabled={loading || saving}
         aria-label={uiText("Nomor pengganti")} placeholder={uiText("Pilih nomor pengganti")} value={target} onChange={setTarget}
-        notFoundContent={uiText("Tidak ada nomor sehat dengan kuota tersedia.")}
+        notFoundContent={uiText("Tidak ada nomor pengganti yang terverifikasi dan memiliki sisa kuota.")}
         options={preview?.options.map(p => ({ value: p.id, label: `${p.name} · ${p.number || "—"} · ${uiText("Sisa kuota")}: ${p.remaining}` }))} />
       {target && <Alert type="info" showIcon
         message={uiText("{{v0}} pesan akan dialihkan ke nomor pengganti.", { v0: transferCount })}

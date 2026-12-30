@@ -11,7 +11,10 @@ const source = { id: sourceId, userId: 'owner', name: 'WA-1', number: '628123456
 const target = { ...source, id: targetId, name: 'WA-2', number: '6281234567891', status: 'OPEN' };
 const foreign = { ...target, id: foreignId, userId: 'other' };
 const phones = [source, target, foreign];
-const socket = { ws: { isOpen: true }, user: { id: 'mock' } };
+let restrictionReply = { is_active: false };
+const socket = { ws: { isOpen: true }, user: { id: 'mock' }, generateMessageTag: () => 'restriction-test',
+  query: async () => ({ tag: 'iq', attrs: {}, content: [{ tag: 'result', attrs: {},
+    content: Buffer.from(JSON.stringify({ data: { xwa2_fetch_account_reachout_timelock: restrictionReply } })) }] }) };
 const sessions = new Map([[targetId, socket], [foreignId, socket]]);
 let jobs = [], policy = null, sourcePolicy = null, sourceUsage = { attempts: 0, failures: 0 }, sourceWindow = null, usage = { attempts: 10, failures: 0 }, window = null, leaseAvailable = true;
 const matches = (row, where = {}) => Object.entries(where).every(([key, value]) => {
@@ -30,11 +33,16 @@ const matches = (row, where = {}) => Object.entries(where).every(([key, value]) 
   return actual === value;
 });
 let senderLease = null;
+const restrictionRows = new Map();
 const db = {
   phone: { findFirst: async ({ where }) => phones.find(p => matches(p, where)), findMany: async ({ where }) => phones.filter(p => matches(p, where)), count: async () => phones.length },
   deviceSendPolicy: { createMany: async () => ({ count: 0 }), findUnique: async ({ where }) => where.phoneId === sourceId ? sourcePolicy : policy },
   deviceDailyUsage: { findUnique: async ({ where }) => where.phoneId_day.phoneId === sourceId ? sourceUsage : usage },
   deviceQuotaWindow: { findUnique: async ({ where }) => where.phoneId === sourceId ? sourceWindow : window },
+  waRestriction: {
+    findUnique: async ({ where }) => restrictionRows.get(where.phoneId) || null,
+    upsert: async ({ where, create, update }) => restrictionRows.set(where.phoneId, { ...create, ...update }),
+  },
   waSenderLease: { createMany: async () => ({ count: 1 }), updateMany: async ({ where, data }) => {
     if (senderLease && matches(senderLease, where)) Object.assign(senderLease, data);
     return { count: Number(leaseAvailable) };
@@ -59,7 +67,7 @@ const db = {
   },
 };
 let beforeTransaction = () => {}, beforeUpdate = () => {};
-db.$queryRaw = async () => [];
+db.$queryRaw = async ([sql], id) => sql.includes('wa_restrictions') && restrictionRows.has(id) ? [restrictionRows.get(id)] : [];
 const updateMany = db.waDispatch.updateMany;
 db.waDispatch.updateMany = async query => { beforeUpdate(); return updateMany(query); };
 db.$transaction = async callback => { beforeTransaction(); return callback(db); };
@@ -68,7 +76,7 @@ const stubs = {
   'src/middleware/apiAuthMiddleware.ts': { default: handler => handler, __esModule: true },
   'src/middleware/apiSuperAdminMiddleware.ts': { default: handler => handler, __esModule: true },
   'src/server/libs/makeWASocket.ts': { session: sessions },
-  'src/server/libs/phoneMaintenance.ts': { phoneMaintenance: new Set() },
+  'src/server/libs/phoneMaintenance.ts': { phoneMaintenance: new Set(), retiredSockets: new WeakSet() },
   'src/server/deviceWebhook/events.ts': {}, 'src/server/dispatchWebhook/events.ts': {},
   'src/server/phoneConnectionInfo.ts': { getPhoneConnectionInfo: async () => ({ state: 'online' }) },
   'src/server/messaging/phonePolicySort.ts': {},
@@ -93,6 +101,7 @@ function load(file) {
   return cache[file] = mod.exports;
 }
 const reassignment = load('src/server/dispatch/reassignment.ts');
+const restrictions = load('src/server/messaging/restrictions.ts');
 const routing = load('src/server/dispatch/senderRouting.ts');
 const handler = load('src/pages/api/phones/[id]/reassign-sender.ts').default;
 const list = load('src/pages/api/phones/index.ts').default;
@@ -118,10 +127,30 @@ async function request(method, body, id = sourceId, userId = 'owner', fn = handl
   ].map((change, i) => ({ ...base, id: `excluded-${i}`, ...change }));
   jobs.push(...exclusions);
   const before = JSON.stringify(exclusions);
+  assert.deepEqual((await request('GET')).data.options, [], 'No choice before successful verification on the current socket');
+  await restrictions.refreshReachoutRestriction(targetId, socket);
   let response = await request('GET');
   assert.equal(response.data.count, 2);
   assert.deepEqual(response.data.options.map(p => p.id), [targetId], 'Only eligible same-owner targets');
   assert.equal(response.data.options[0].remaining, 190);
+  const unchanged = JSON.stringify(jobs);
+  restrictionReply = { is_active: true, enforcement_type: 'DEFAULT' };
+  assert.equal((await request('POST', { targetPhoneId: targetId })).code, 409, 'Recheck detects a restriction that appeared after GET');
+  assert.deepEqual((await request('GET')).data.options, [], 'Known active restriction hidden while socket stays connected');
+  restrictionReply = {};
+  assert.equal((await request('POST', { targetPhoneId: targetId })).code, 409, 'Missing restriction flag cannot approve transfer');
+  assert.equal(restrictionRows.get(targetId).active, true, 'Ambiguous reply preserves last active restriction');
+  restrictionReply = { is_active: false };
+  beforeTransaction = () => { restrictionRows.get(targetId).active = true; };
+  assert.equal((await request('POST', { targetPhoneId: targetId })).code, 409, 'Restriction recorded before transaction blocks changes');
+  beforeTransaction = () => {};
+  assert.equal(JSON.stringify(jobs), unchanged, 'Rejected transfers leave the original queue intact');
+  await restrictions.refreshReachoutRestriction(targetId, socket);
+  restrictionRows.get(targetId).checkedAt = new Date(Date.now() - 6 * 60_000);
+  assert.deepEqual((await request('GET')).data.options, [], 'Stale persisted result is not an eligible choice');
+  const { waRestrictionStatus } = load('src/lib/waRestrictionStatus.ts');
+  assert.equal(waRestrictionStatus({ active: false, checkedAt: new Date() }, false), 'unknown', 'Fresh inactive result is not current when the phone is offline');
+  assert.equal(waRestrictionStatus({ active: true, checkedAt: new Date() }, false), 'active', 'An offline phone retains a known active restriction');
   assert.equal((await request('POST', { targetPhoneId: foreignId })).code, 400);
   assert.equal((await request('GET', null, sourceId, 'other')).code, 404);
   assert.equal((await request('POST', { targetPhoneId: sourceId })).code, 400);

@@ -6,7 +6,9 @@ Hitungan mengikuti perangkat pengirim yang ditugaskan, termasuk setelah pengalih
 
 Menu aksi **Ubah nomor pengiriman** membuka jumlah antrean yang memenuhi syarat
 dan pilihan nomor aktif, terhubung, sehat, tidak maintenance/dijeda dan memiliki
-sisa kuota setelah batas pemanasan. Semua pilihan harus milik akun yang sama
+sisa kuota setelah batas pemanasan. Pilihan WhatsApp memerlukan hasil pemeriksaan
+pembatasan yang masih baru dari sesi tertaut dan tidak menunjukkan pembatasan aktif.
+Semua pilihan harus milik akun yang sama
 dengan perangkat asal, termasuk untuk super admin. Tidak perlu Grup Pengirim.
 Nomor fisik yang sama tidak bisa dipilih sebagai pengganti.
 
@@ -23,7 +25,10 @@ GET/POST `/api/phones/:id/reassign-sender` memakai autentikasi dashboard.
 GET mengembalikan `{ "count": N, "todayCount": N, "previousCount": N, "options": [...] }`.
 POST menerima `{ "targetPhoneId": "UUID", "scope": "today" | "all" }`;
 `scope` yang tidak dikirim tetap berarti `all` untuk kompatibilitas pemanggil lama.
-Nilai cakupan lain ditolak. Ketersediaan diperiksa lagi saat simpan.
+Nilai cakupan lain ditolak. Saat simpan, server meminta status pembatasan langsung
+dari sesi nomor pengganti WhatsApp. Pembatasan aktif dan pemeriksaan yang gagal atau
+tidak memberikan status yang jelas membatalkan pengalihan. Keputusan akhir juga
+memeriksa ulang status tersimpan dan sisa kuota sebelum mengubah antrean.
 Respons `{ "count": N }` menyatakan jumlah aktual yang berhasil dialihkan.
 Jika tidak ada pesan yang masih memenuhi syarat, hasilnya nol.
 

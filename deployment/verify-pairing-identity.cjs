@@ -83,6 +83,7 @@ function fixture({ dbFailure = false, initialNumber = A } = {}) {
     '../../lib/autoReplyAge': load('src/lib/autoReplyAge.ts'),
     '../messaging/trafficGuard': { trafficContentHash: () => 'hash' }, '../dispatch/settings': { getTrafficPolicy: async () => ({ enabled: false }) },
     '../messaging/restrictions': { recordRestriction: async () => {}, refreshRestrictions: async () => {}, requireUnrestricted: async () => {} },
+    '../../lib/waRestrictionStatus': { WA_RESTRICTION_CHECK_INTERVAL_MS: 300_000 },
     'pino-pretty': {}, pino: () => ({}),
     '../messaging/safety': { SendGuardError, captureStop: async () => { incomingEffects.stops++; return true; }, usageDay: () => '2026-11-01', reserveSend: async () => { reservations++; await onReserve?.(); return 'day'; }, recipientBlocked: async () => false },
     '@whiskeysockets/baileys': { __esModule: true, default: async () => socket, useMultiFileAuthState: async () => ({ state: {}, saveCreds: async () => {} }) },

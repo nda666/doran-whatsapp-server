@@ -4,7 +4,7 @@ import apiAuthMiddleware from "@/middleware/apiSuperAdminMiddleware";
 import type { AuthNextApiRequest } from "@/types/global";
 import { ownerScope } from "@/lib/access";
 import { prisma } from "@/lib/prisma";
-import { reassignmentWhere, replacementQuota } from "@/server/dispatch/reassignment";
+import { reassignmentWhere, replacementQuota, verifyReplacementRestriction } from "@/server/dispatch/reassignment";
 import { senderNumber } from "@/server/dispatch/senderNumberMembership";
 import { isTelegramDevice } from "@/lib/messagingChannel";
 import { dispatchDateFilter } from "@/lib/dispatchDateFilter";
@@ -49,12 +49,21 @@ async function handler(req: AuthNextApiRequest, res: NextApiResponse) {
   // quota sleep is cleared; message age and other backoffs remain unchanged.
   const where = await reassignmentWhere(source);
   if (input.data.scope === "today") where.createdAt = todayRange;
+  // Ask the linked device outside the transaction so network latency never holds database locks.
+  if (!await verifyReplacementRestriction(target)) {
+    return res.status(409).json({ message: "Status pembatasan WA nomor pengganti belum dapat diverifikasi. Muat ulang daftar nomor." });
+  }
   const data = { senderPhoneId: target.id, senderGroupId: null, lastError: null };
   await prisma.deviceSendPolicy.createMany({ data: [{ phoneId: target.id }], skipDuplicates: true });
   const count = await prisma.$transaction(async tx => {
     // Share the transport quota mutex so sends cannot consume quota between
     // this check and the bounded reassignment. Moving jobs does not consume quota.
     await tx.$queryRaw`SELECT phoneId FROM device_send_policies WHERE phoneId = ${target.id} FOR UPDATE`;
+    if (!isTelegramDevice(target)) {
+      // Serialize the assignment with restriction notifications persisted during save.
+      const restrictions = await tx.$queryRaw<{ active: boolean | number }[]>`SELECT active FROM wa_restrictions WHERE phoneId = ${target.id} FOR UPDATE`;
+      if (restrictions[0]?.active) return "restricted";
+    }
     const quota = await replacementQuota(target, tx);
     if (!quota) return null;
     const selected = await tx.waDispatch.findMany({ where, orderBy: [{ createdAt: "asc" }, { id: "asc" }],
@@ -78,6 +87,7 @@ async function handler(req: AuthNextApiRequest, res: NextApiResponse) {
     }
     return quotaWaiting.count + remaining.count;
   });
+  if (count === "restricted") return res.status(409).json({ message: "Nomor pengganti sedang terkena pembatasan WhatsApp. Pilih nomor lain." });
   if (count === null) return res.status(409).json({ message: "Nomor pengganti sudah tidak tersedia, tidak sehat, atau kuotanya habis. Muat ulang daftar nomor." });
   return res.json({ count });
 }

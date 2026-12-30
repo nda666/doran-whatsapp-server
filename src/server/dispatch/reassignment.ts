@@ -1,13 +1,15 @@
 import type { Phone, Prisma } from "@prisma/client";
 import { prisma } from "../../lib/prisma";
 import { session } from "../libs/makeWASocket";
-import { phoneMaintenance } from "../libs/phoneMaintenance";
+import { phoneMaintenance, retiredSockets } from "../libs/phoneMaintenance";
 import { healthAssessment, usageDay, warmupLimit } from "../messaging/safety";
 import { deviceDailyQuota, DEFAULT_DEVICE_DAILY_QUOTA } from "../../lib/deviceQuota";
 import { effectiveQuotaReset, quotaWindowState } from "../../lib/quotaReset";
 import { getDispatchAgeCutoff, getGlobalDeviceQuota, getQuotaReset, getWarmupDailyLimits } from "./settings";
 import { isTelegramDevice } from "../../lib/messagingChannel";
 import { telegramEnabled } from "../telegram/availability";
+import { waRestrictionStatus } from "../../lib/waRestrictionStatus";
+import { hasRecentRestrictionCheck, refreshReachoutRestriction } from "../messaging/restrictions";
 
 // A sender assignment never changes the origin used for authentication/deduplication.
 export const assignedSenderWhere = (phoneId: string): Prisma.WaDispatchWhereInput => ({
@@ -47,11 +49,36 @@ async function senderQuota(phone: Phone, db: Prisma.TransactionClient = prisma) 
   return { saved, usage, used, limit };
 }
 
+function replacementSocket(phoneId: string) {
+  const socket = session.get(phoneId);
+  return process.env.WHATSAPP_ENABLED !== "false" && socket?.ws.isOpen && socket.user && !retiredSockets.has(socket) ? socket : null;
+}
+
+export async function verifyReplacementRestriction(phone: Phone) {
+  if (isTelegramDevice(phone)) return true;
+  const socket = replacementSocket(phone.id);
+  if (!socket) return false;
+  try {
+    await refreshReachoutRestriction(phone.id, socket);
+    return replacementSocket(phone.id) === socket;
+  } catch {
+    return false;
+  }
+}
+
 // This is a preview, never a reservation. The normal transport guard reserves
 // quota atomically and rechecks hours, pauses, health, warmup and intervals.
 export async function replacementQuota(phone: Phone, db: Prisma.TransactionClient = prisma) {
-  const socket = session.get(phone.id);
-  if (phone.active !== 1 || phoneMaintenance.has(phone.id) || (isTelegramDevice(phone) ? !telegramEnabled() : process.env.WHATSAPP_ENABLED === "false" || !socket?.ws.isOpen || !socket.user)) return null;
+  const telegram = isTelegramDevice(phone);
+  if (phone.active !== 1 || phoneMaintenance.has(phone.id)) return null;
+  if (telegram) {
+    if (!telegramEnabled()) return null;
+  } else {
+    const socket = replacementSocket(phone.id);
+    if (!socket || !hasRecentRestrictionCheck(socket)) return null;
+    const restriction = await db.waRestriction.findUnique({ where: { phoneId: phone.id }, select: { active: true, checkedAt: true } });
+    if (waRestrictionStatus(restriction, true) !== "inactive") return null;
+  }
   const { saved, usage, used, limit } = await senderQuota(phone, db);
   if (saved?.paused || healthAssessment(usage?.attempts || 0, usage?.failures || 0).stop) return null;
   return used < limit ? { remaining: limit - used, limit } : null;

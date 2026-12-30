@@ -40,7 +40,8 @@ import { getAutoReplyMaxAgeSeconds } from "../messaging/autoReplyAge";
 import { autoReplyAgeAllowed } from "../../lib/autoReplyAge";
 import { recordReply } from "../messaging/engagement";
 import { usageDay } from "../messaging/safety";
-import { recordRestriction, refreshRestrictions, requireUnrestricted } from "../messaging/restrictions";
+import { recordRestriction, refreshReachoutRestriction, refreshRestrictions, requireUnrestricted } from "../messaging/restrictions";
+import { WA_RESTRICTION_CHECK_INTERVAL_MS } from "../../lib/waRestrictionStatus";
 
 const shared = globalThis as typeof globalThis & {
   doranWaSessions?: Map<string, WASocket>;
@@ -172,7 +173,7 @@ const createWASocket = async (
       if (!retiredSockets.has(_waSocket) && session.get(phoneId) === _waSocket && _waSocket.ws.isOpen && _waSocket.user) {
         activeOwner().then(async active => { if (active) await refreshRestrictions(phoneId, _waSocket); }).catch(() => console.error("WA_RESTRICTION_QUERY_FAILED", phoneId));
       }
-    }, 300_000);
+    }, WA_RESTRICTION_CHECK_INTERVAL_MS);
     restrictionTimer.unref();
     const sendMessage = _waSocket.sendMessage.bind(_waSocket);
     _waSocket.ev.on("contacts.upsert", contacts => {
@@ -248,7 +249,7 @@ const createWASocket = async (
 
     // return _waSocket;
     _waSocket.ev.on("connection.update", async (update) => {
-      if (update.reachoutTimeLock && session.get(phoneId) === _waSocket && !retiredSockets.has(_waSocket)) {
+      if (update.reachoutTimeLock?.isActive === true && session.get(phoneId) === _waSocket && !retiredSockets.has(_waSocket)) {
         recordRestriction(phoneId, update.reachoutTimeLock).catch(() => console.error("WA_RESTRICTION_SAVE_FAILED", phoneId));
       }
       if (update.connection === "close") {
@@ -258,6 +259,8 @@ const createWASocket = async (
         closing.catch(() => console.error("WA_AUTH_CLOSE_FAILED", phoneId));
       }
       if (!await activeOwner()) return;
+      // An inactive notification can also mean Baileys received no is_active flag.
+      if (update.reachoutTimeLock?.isActive === false && _waSocket.ws.isOpen) refreshReachoutRestriction(phoneId, _waSocket).catch(() => console.error("WA_RESTRICTION_QUERY_FAILED", phoneId));
       if (update.connection === "open") refreshRestrictions(phoneId, _waSocket).catch(() => console.error("WA_RESTRICTION_QUERY_FAILED", phoneId));
       recordQrState(_waSocket, update, WaSockQrTimeout);
       connectionUpdate(_waSocket, userId, phoneId, update).catch(error => {

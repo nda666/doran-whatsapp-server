@@ -13,6 +13,8 @@ import { deviceSendIntervalRange } from "@/lib/deviceSendInterval";
 import OperatingHoursFields from "../OperatingHoursFields";
 import { operatingHoursLabel, type OperatingHours } from "@/lib/operatingHours";
 import type { QuotaReset } from "@/lib/quotaReset";
+import { waRestrictionStatus } from "@/lib/waRestrictionStatus";
+import { isTelegramDevice } from "@/lib/messagingChannel";
 
 export type DevicePolicy = {
   id: string;
@@ -55,10 +57,14 @@ export function phonePolicyColumns(uiText: UiTranslator, getPolicy: (id: string)
       const description = policy.health.score === null && reason === "Data belum cukup (minimal 20 percobaan hari ini)"
         ? uiText("Minimal 20 percobaan hari ini") : uiText(reason);
       const stopped = policy.paused || (policy.adaptiveEnabled && policy.health.stop);
+      const restrictionStatus = waRestrictionStatus(policy.restriction, phone.isOnline);
+      const restrictionLabel = restrictionStatus === "active" ? uiText("Pembatasan WA: {{v0}}", { v0: policy.restriction?.reason || uiText("Aktif") })
+        : restrictionStatus === "inactive" ? uiText("Pembatasan WA: tidak terdeteksi saat pemeriksaan") : uiText("Pembatasan WA: status terkini belum terverifikasi");
       return <div style={{ display: "flex", flexDirection: "column", gap: 4, minWidth: 200, maxWidth: 250 }}>
-        <Tag color={policy.restriction?.active ? "red" : policy.restriction?.checkedAt ? "blue" : "default"} style={{ whiteSpace: "normal" }}>
-          {policy.restriction?.active ? `Pembatasan WA: ${policy.restriction.reason || "Aktif"}` : policy.restriction?.checkedAt ? "Pembatasan WA: tidak aktif saat pemeriksaan" : "Pembatasan WA: belum diperiksa"}
-        </Tag>
+        {!isTelegramDevice(phone) && <>
+          <Tag color={restrictionStatus === "active" ? "red" : restrictionStatus === "inactive" ? "blue" : "gold"} style={{ whiteSpace: "normal" }}>{restrictionLabel}</Tag>
+          {policy.restriction?.checkedAt && <Typography.Text type="secondary" style={detailStyle}>{uiText("Pemeriksaan WA terakhir: {{v0}} WIB", { v0: uiText.date(policy.restriction.checkedAt) })}</Typography.Text>}
+        </>}
         {policy.restriction?.active && <Typography.Text type="secondary" style={detailStyle}>{policy.restriction.endsAt ? `Perkiraan berakhir: ${uiText.date(policy.restriction.endsAt)} WIB. Perlu pemeriksaan ulang.` : "Waktu berakhir belum diberikan WhatsApp."}</Typography.Text>}
         {policy.restriction?.newChatCap?.total_quota != null && <Typography.Text type="secondary" style={detailStyle}>Percakapan baru WA: {policy.restriction.newChatCap.used_quota ?? "?"} / {policy.restriction.newChatCap.total_quota}</Typography.Text>}
         {policy.health.score === null ? <Typography.Text>{uiText("Data belum cukup")}</Typography.Text> : <Progress percent={policy.health.score} status={policy.health.stop ? "exception" : "normal"} style={{ margin: 0 }} />}
@@ -67,7 +73,7 @@ export function phonePolicyColumns(uiText: UiTranslator, getPolicy: (id: string)
           {uiText("Balasan hari ini:")} {policy.engagement.replies}{policy.engagement.replyRate === null ? "" : ` (${Math.round(policy.engagement.replyRate * 100)}%)`}
           {policy.engagement.quietHourShare !== null && policy.engagement.quietHourShare > 0.2 ? ` · ${uiText("Kirim malam")} ${Math.round(policy.engagement.quietHourShare * 100)}%` : ""}
         </Typography.Text>}
-        <Tag color={stopped ? "red" : policy.operatingHoursState.open ? "green" : "gold"} style={{ alignSelf: "flex-start", whiteSpace: "normal" }}>
+        <Tag color={stopped || policy.restriction?.active ? "red" : policy.operatingHoursState.open ? "green" : "gold"} style={{ alignSelf: "flex-start", whiteSpace: "normal" }}>
           {policy.restriction?.active ? "Dihentikan: pembatasan WhatsApp" : policy.paused ? policy.pauseReason ? uiText("Dihentikan: pembatasan WhatsApp") : uiText("Dijeda admin") : stopped ? uiText("Dihentikan otomatis") : policy.operatingHoursState.open ? uiText("Siap mengirim") : uiText("Di luar jam operasional")}
         </Tag>
       </div>;
